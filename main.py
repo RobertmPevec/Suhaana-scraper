@@ -50,7 +50,7 @@ async def run_scrapers(inputs: dict) -> dict:
     for post in raw_posts:
         linkedin_data.append({
             "text": post.get("text", ""),
-            "date": post.get("age", "Unknown"),
+            "date": post.get("date") or post.get("age", "Unknown"),
             "url": post.get("url", ""),
             "hashtags": [],
             "embedded_links": [],

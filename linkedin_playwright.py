@@ -1,12 +1,14 @@
 import os
 import re
+import json
+import base64
 import random
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
+import requests
 from playwright.async_api import async_playwright
-from google import genai
 from pydantic import BaseModel, Field
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment
@@ -15,7 +17,9 @@ from openpyxl.cell.text import InlineFont
 
 load_dotenv()
 
-GEMINI_MODEL = "gemini-3.1-flash-lite-preview"
+# DeepSeek (OpenAI-compatible API). `deepseek-flash` = DeepSeek-V4.1-Flash.
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 
 
 # ── Pydantic Model ───────────────────────────────────────────────────────────
@@ -29,7 +33,7 @@ class BatchSummaries(BaseModel):
         description="List of concise 1-2 sentence summaries, one per post in the same order they were provided."
     )
     categories: list[str] = Field(
-        description="List of event categories, one per post in the same order. Must be one of: 'Conferences / Keynotes / Webinars', 'Financial Events', 'Corporate Milestones', 'Community Engagement / Sponsorships', 'Career Fairs / Student Events', 'Celebrations', or 'N/A' if the post is not about an event."
+        description="List of event categories, one per post in the same order. Must be one of: 'conferences / keynotes / panels/ tradeshows / awards, webinars', 'sponsorships', 'community engagement', 'sustainability initiatives', 'student / career events', 'public holidays / major celebrations and observances', 'corporate milestones & partnerships', 'financial events', or 'N/A' if the post doesn't fit one of these categories."
     )
 
 
@@ -61,12 +65,256 @@ def parse_age_to_months(age_text: str) -> float:
     return 0
 
 
+# ── Helpers: fast, resilient element extraction ──────────────────────────────
+
+# LinkedIn's markup now uses hashed class names that change every deploy, so
+# match on roles, componentkeys and data-testids instead.
+#
+# LinkedIn currently serves two different front ends for company feeds, and
+# which one you get varies by account/session, so both are supported:
+#   - "new" (SDUI): div[role=listitem] cards with componentkeys, no data-urn
+#   - "old" (Ember): div.feed-shared-update-v2 cards carrying a data-urn
+NEW_CARD_SELECTOR = "div[role='listitem'][componentkey*='update-card']"
+OLD_CARD_SELECTOR = "div.feed-shared-update-v2[data-urn]"
+POST_CARD_SELECTOR = f"{NEW_CARD_SELECTOR}, {OLD_CARD_SELECTOR}"
+
+TEXT_SELECTORS = [
+    "[data-testid='expandable-text-box']",                         # new layout
+    ".feed-shared-update-v2__description .update-components-text",  # old layout
+    ".update-components-update-v2__commentary",
+]
+
+# Old-layout cards state their URN outright.
+DATA_URN_RE = re.compile(r"^urn:li:(activity|ugcPost|share):\d+$")
+
+# Old-layout header line holding the age, e.g. "2h •" / "3w • Edited •".
+OLD_AGE_SELECTOR = ".update-components-actor__sub-description"
+
+# Collapsed posts end with the "… more" toggle's label.
+MORE_SUFFIX_RE = re.compile(r"\s*…\s*more\s*$")
+
+AGE_RE = re.compile(
+    r"\b(\d+)\s*(hours|hour|hrs|hr|days|day|weeks|week|months|month|mo|years|year|yrs|yr|min|h|d|w|m|y)\b",
+    re.I,
+)
+
+UNIT_MAP = {
+    "h": "h", "hr": "h", "hrs": "h", "hour": "h", "hours": "h",
+    "d": "d", "day": "d", "days": "d",
+    "w": "w", "week": "w", "weeks": "w",
+    "mo": "mo", "month": "mo", "months": "mo",
+    "y": "yr", "yr": "yr", "yrs": "yr", "year": "yr", "years": "yr",
+    "m": "m", "min": "m",
+}
+
+
+async def text_if_present(scope, selector: str) -> str:
+    """inner_text for the first match, or '' straight away if it isn't there.
+
+    count() answers immediately instead of auto-waiting the full 30s default,
+    which is what made every missing selector cost half a minute.
+    """
+    try:
+        loc = scope.locator(selector).first
+        if await loc.count() == 0:
+            return ""
+        return (await loc.inner_text(timeout=2000)).strip()
+    except Exception:
+        return ""
+
+
+def normalize_age(raw: str) -> str:
+    """Pull a '2mo' / '3w' style age out of a messy LinkedIn string."""
+    match = AGE_RE.search(raw)
+    if not match:
+        return ""
+    unit = UNIT_MAP.get(match.group(2).lower(), "")
+    return f"{match.group(1)}{unit}" if unit else ""
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    value = shift = 0
+    while pos < len(data):
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            break
+    return value, pos
+
+
+# The key's leading protobuf tag says which kind of URN the post ID is.
+URN_TYPES = {
+    0x0A: "activity",  # keys starting 'Cg…'
+    0x12: "ugcPost",   # keys starting 'Eg…'
+}
+
+
+def post_urn_from_key(key: str) -> str:
+    """Decode the post URN packed into a card's comment-tools componentkey.
+
+    Cards no longer carry a data-urn or permalink. The key looks like
+    'EgsIgMC38JDBn8jQAQ-replaceableCommentTools...', where the leading token
+    is a base64 protobuf: the first byte picks the URN type and the inner
+    varint is the zigzag-encoded post ID.
+    """
+    token = key.split("-replaceableCommentTools")[0]
+    try:
+        data = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        urn_type = URN_TYPES.get(data[0])
+        if not urn_type:
+            return ""
+        _, pos = _read_varint(data, 1)  # length of the wrapping message
+        if data[pos] != 0x08:
+            return ""
+        value, _ = _read_varint(data, pos + 1)
+    except Exception:
+        return ""
+
+    post_id = value >> 1
+    # Post IDs embed a millisecond timestamp in their top bits — reject
+    # anything that doesn't decode to a sane date.
+    posted = (post_id >> 22) / 1000
+    if not datetime(2010, 1, 1).timestamp() < posted < datetime.now().timestamp() + 86400:
+        return ""
+    return f"urn:li:{urn_type}:{post_id}"
+
+
+def date_from_post_id(post_id: str) -> datetime:
+    """Exact posting time — post IDs carry it as milliseconds in their top bits."""
+    return datetime.fromtimestamp((int(post_id) >> 22) / 1000)
+
+
+def format_post_date(posted: datetime) -> str:
+    """Day Month Year, e.g. '9 October 2026'."""
+    return f"{posted.day} {posted:%B %Y}"
+
+
+def age_from_date(posted: datetime) -> str:
+    """Post age in the '3d' / '2w' / '4mo' style the rest of the code uses."""
+    delta = datetime.now() - posted
+    days = delta.days
+    if days < 1:
+        return f"{delta.seconds // 3600}h"
+    if days < 7:
+        return f"{days}d"
+    if days < 30:
+        return f"{days // 7}w"
+    if days < 365:
+        return f"{days // 30}mo"
+    return f"{days // 365}yr"
+
+
+# Per card, a key that identifies the post: the old layout's data-urn, or the
+# new layout's comment-tools componentkey (which encodes the post ID). Empty
+# for cards still loading — those always get a full look.
+CARD_KEYS_JS = """(selector) => Array.from(document.querySelectorAll(selector), card => {
+    const urn = card.getAttribute('data-urn');
+    if (urn) return urn;
+    const tools = card.querySelector("[componentkey*='replaceableCommentTools']");
+    return (tools && tools.getAttribute('componentkey')) || '';
+})"""
+
+
+async def extract_post_urn(post_el) -> str:
+    # Old layout: the URN is an attribute on the card itself.
+    data_urn = (await post_el.get_attribute("data-urn") or "").strip()
+    if DATA_URN_RE.match(data_urn):
+        return data_urn
+
+    key_el = post_el.locator("[componentkey*='replaceableCommentTools']").first
+    if await key_el.count() == 0:
+        return ""
+    return post_urn_from_key(await key_el.get_attribute("componentkey") or "")
+
+
+# Header dates read "Oct 8 • Edited", or "Sep 13, 2025" for older years.
+HEADER_DATE_RE = re.compile(r"^([A-Z][a-z]{2}) (\d{1,2})(?:, (\d{4}))?\b")
+
+
+AGE_UNIT_DELTAS = {
+    "m": timedelta(minutes=1), "h": timedelta(hours=1), "d": timedelta(days=1),
+    "w": timedelta(weeks=1), "mo": timedelta(days=30), "yr": timedelta(days=365),
+}
+
+
+def date_from_header_date(line: str) -> datetime | None:
+    match = HEADER_DATE_RE.match(line)
+    if not match:
+        return None
+    month, day, year = match.groups()
+    now = datetime.now()
+    try:
+        posted = datetime.strptime(f"{month} {day} {year or now.year}", "%b %d %Y")
+    except ValueError:
+        return None
+    if not year and posted > now:
+        posted = posted.replace(year=now.year - 1)
+    return posted
+
+
+async def extract_post_date(post_el, post_urn: str) -> datetime | None:
+    """Date from the post ID, else from the header's 'Oct 8' / 'Yesterday' / '2w' line."""
+    if post_urn:
+        try:
+            posted = date_from_post_id(post_urn.rsplit(":", 1)[-1])
+            if datetime(2010, 1, 1) < posted < datetime.now() + timedelta(days=1):
+                return posted
+        except (ValueError, OverflowError, OSError):
+            pass
+
+    # Old layout keeps the age in a dedicated header span.
+    old_age = await text_if_present(post_el, OLD_AGE_SELECTOR)
+    try:
+        lines = [old_age] if old_age else (await post_el.inner_text(timeout=2000)).splitlines()
+    except Exception:
+        return None
+    for line in lines[:8]:
+        line = line.strip()
+        if line.lower() == "yesterday":
+            return datetime.now() - timedelta(days=1)
+        posted = date_from_header_date(line)
+        if posted:
+            return posted
+        if len(line) < 20:
+            age = normalize_age(line)
+            if age:
+                num, unit = re.match(r"(\d+)(\D+)", age).groups()
+                return datetime.now() - int(num) * AGE_UNIT_DELTAS[unit]
+    return None
+
+
+async def extract_post_text(post_el) -> str:
+    for selector in TEXT_SELECTORS:
+        text = await text_if_present(post_el, selector)
+        if text:
+            return MORE_SUFFIX_RE.sub("", text)
+    return ""
+
+
+# Filled in as scraping proceeds, so an interrupted run can still be exported.
+PARTIAL_POSTS: list[dict] = []
+
+
+def save_progress(posts: list[dict], company_url: str) -> str:
+    """Checkpoint scraped posts to JSON so an interrupted run isn't lost."""
+    os.makedirs("output", exist_ok=True)
+    company_slug = company_url.rstrip("/").split("/company/")[-1].split("/")[0]
+    path = f"output/{company_slug}_raw_posts.json"
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(posts, fh, ensure_ascii=False, indent=2)
+    return path
+
+
 # ── Scrape LinkedIn Posts with Playwright (Async) ────────────────────────────
 
 async def scrape_linkedin_posts(company_url: str, months_back: int) -> list[dict]:
     """Open LinkedIn, let user log in, then scrape company posts."""
 
-    # Ensure URL ends with /posts/
+    # Ensure URL ends with /posts/ — drop any ?query/#fragment first, or the
+    # suffix lands inside the query string ("?feedView=all/posts/").
+    company_url = company_url.strip().split("?")[0].split("#")[0]
     posts_url = company_url.rstrip("/")
     if not posts_url.endswith("/posts"):
         posts_url += "/posts/"
@@ -118,6 +366,11 @@ async def scrape_linkedin_posts(company_url: str, months_back: int) -> list[dict
         await page.wait_for_url("**/feed/**", timeout=120000)
         print("Logged in!")
 
+        # Past login, no element lookup should ever block for Playwright's 30s
+        # default — a missing selector must fail fast, not stall the scrape.
+        page.set_default_timeout(5000)
+        page.set_default_navigation_timeout(60000)
+
         # Step 3: Navigate to company posts page
         print(f"Navigating to {posts_url}...")
         await page.goto(posts_url, wait_until="domcontentloaded")
@@ -126,57 +379,70 @@ async def scrape_linkedin_posts(company_url: str, months_back: int) -> list[dict
         # Step 4: Click "Sort by" dropdown and select "Recent"
         print("Sorting by Recent...")
         try:
-            sort_button = page.locator("#sort-dropdown-trigger")
-            await sort_button.click()
+            # The trigger is a div[role=button] reading "Sort by: Top".
+            sort_button = page.get_by_role("button", name=re.compile(r"Sort by", re.I)).first
+            await sort_button.click(timeout=15000)
             await asyncio.sleep(1)
 
-            recent_option = page.locator("button[role='option']").filter(has_text="Recent")
+            recent_option = page.get_by_text("Recent", exact=True).filter(visible=True).first
             await recent_option.click()
             await asyncio.sleep(2)
-            print("Sorted by Recent.")
+
+            if "recent" in (await sort_button.inner_text()).lower():
+                print("Sorted by Recent.")
+            else:
+                print("[!] Clicked Recent but the sort label didn't change. Continuing anyway.")
         except Exception as e:
             print(f"[!] Could not sort by Recent: {e}. Continuing with default sort.")
 
+        try:
+            await page.locator(POST_CARD_SELECTOR).first.wait_for(timeout=20000)
+        except Exception:
+            print("[!] No post cards appeared — LinkedIn's markup may have changed again.")
+
         # Step 5: Scroll and scrape posts
         print(f"Scraping posts (up to {months_back} months back)...")
-        posts = []
+        PARTIAL_POSTS.clear()
+        posts = PARTIAL_POSTS
         seen_ids = set()
         stop_scraping = False
         scroll_count = 0
         no_new_posts_count = 0
 
+        # Cards we're finished with (scraped, or given up on), keyed by their
+        # stable per-post key. LinkedIn virtualizes the feed — cards scrolled
+        # past get removed and new ones arrive as empty placeholders that fill
+        # in later — so we can't track progress by card position/count.
+        done_keys: set[str] = set()
+        empty_attempts: dict[str, int] = {}
+        cards = page.locator(POST_CARD_SELECTOR)
+
         while not stop_scraping:
-            post_elements = await page.locator("div.feed-shared-update-v2").all()
+            # One round trip for every card's key, so already-handled cards
+            # are skipped without touching them individually.
+            card_keys = await page.evaluate(CARD_KEYS_JS, POST_CARD_SELECTOR)
 
             new_posts_found = 0
-            for post_el in post_elements:
+            for index, card_key in enumerate(card_keys):
+                if card_key and card_key in done_keys:
+                    continue
+                post_el = cards.nth(index)
                 try:
-                    urn = await post_el.get_attribute("data-urn") or ""
-                    activity_id = ""
-                    if "activity:" in urn:
-                        activity_id = urn.split("activity:")[-1]
+                    post_urn = await extract_post_urn(post_el)
+                    activity_id = post_urn.rsplit(":", 1)[-1] if post_urn else ""
 
-                    if not activity_id:
-                        try:
-                            link_el = post_el.locator("a[href*='activity']").first
-                            href = await link_el.get_attribute("href") or ""
-                            match = re.search(r"activity[:-](\d+)", href)
-                            if match:
-                                activity_id = match.group(1)
-                        except:
-                            pass
-
-                    if not activity_id or activity_id in seen_ids:
+                    # If the ID can't be decoded, still keep the post — dedupe
+                    # on the card's componentkey and leave the link blank.
+                    dedupe_key = post_urn or await post_el.get_attribute("componentkey") or ""
+                    if not dedupe_key or dedupe_key in seen_ids:
+                        if dedupe_key and card_key:
+                            done_keys.add(card_key)
                         continue
 
-                    # Get post age
-                    age_text = ""
-                    try:
-                        age_el = post_el.locator("span.update-components-actor__sub-description span[aria-hidden='true']").first
-                        raw_age = (await age_el.inner_text()).strip()
-                        age_text = raw_age.split("•")[0].strip()
-                    except:
-                        pass
+                    # Get post date — the age drives the months-back cutoff
+                    posted = await extract_post_date(post_el, post_urn)
+                    age_text = age_from_date(posted) if posted else ""
+                    post_date = format_post_date(posted) if posted else ""
 
                     # Check if we've gone past the time limit
                     if age_text:
@@ -187,39 +453,47 @@ async def scrape_linkedin_posts(company_url: str, months_back: int) -> list[dict
                             break
 
                     # Get post text
-                    post_text = ""
-                    try:
-                        text_el = post_el.locator("div.update-components-text span[dir='ltr']").first
-                        post_text = (await text_el.inner_text()).strip()
-                    except:
-                        try:
-                            text_el = post_el.locator("div.update-components-text").first
-                            post_text = (await text_el.inner_text()).strip()
-                        except:
-                            pass
+                    post_text = await extract_post_text(post_el)
 
                     if not post_text:
+                        # Probably still a loading placeholder — retry it on the
+                        # next passes, then give up (e.g. image-only posts).
+                        if card_key:
+                            empty_attempts[card_key] = empty_attempts.get(card_key, 0) + 1
+                            if empty_attempts[card_key] >= 3:
+                                done_keys.add(card_key)
                         continue
 
-                    post_url = f"https://www.linkedin.com/feed/update/urn:li:activity:{activity_id}"
+                    post_url = (
+                        f"https://www.linkedin.com/feed/update/{post_urn}/"
+                        if post_urn else ""
+                    )
 
-                    seen_ids.add(activity_id)
+                    seen_ids.add(dedupe_key)
+                    if card_key:
+                        done_keys.add(card_key)
                     new_posts_found += 1
                     posts.append({
                         "text": post_text,
                         "age": age_text,
+                        "date": post_date,
                         "url": post_url,
                         "activity_id": activity_id,
                     })
-                    print(f"  [{len(posts)}] Scraped post ({age_text}): {post_text[:80]}...")
+                    print(f"  [{len(posts)}] Scraped post ({post_date or 'no date'}): {post_text[:80]}...")
+
+                    if len(posts) % 10 == 0:
+                        save_progress(posts, company_url)
 
                 except Exception as e:
                     continue
 
             if new_posts_found == 0:
                 no_new_posts_count += 1
-                if no_new_posts_count >= 10:
-                    print("No new posts found after 10 scrolls. Stopping.")
+                pending = sum(1 for k in card_keys if not k or k not in done_keys)
+                print(f"  (no new posts this pass — {len(card_keys)} cards on page, {pending} not yet readable)")
+                if no_new_posts_count >= 4:
+                    print("No new posts found after 4 scrolls. Stopping.")
                     break
             else:
                 no_new_posts_count = 0
@@ -230,97 +504,159 @@ async def scrape_linkedin_posts(company_url: str, months_back: int) -> list[dict
             # Scroll down like a real human with a mouse wheel
             scroll_count += 1
 
+            # Wheel events go to the element under the cursor, which starts at
+            # (0,0) — LinkedIn's fixed nav bar, which doesn't scroll. Park the
+            # cursor over the feed first.
+            await page.mouse.move(random.randint(500, 900), random.randint(400, 700))
+
+            before_y = await page.evaluate("window.scrollY")
+
             # Occasionally scroll up a little (like re-reading something)
             if random.random() < 0.15:
-                for _ in range(random.randint(2, 5)):
-                    await page.mouse.wheel(0, -random.randint(30, 80))
-                    await asyncio.sleep(random.uniform(0.02, 0.08))
+                await page.mouse.wheel(0, -random.randint(150, 300))
                 await asyncio.sleep(random.uniform(0.5, 1.5))
 
-            # Simulate real mouse wheel: many small ticks with tiny delays
-            total_scroll = random.randint(400, 900)
-            tick_size = random.randint(40, 100)  # Each wheel tick
+            # A few big ticks — 40px ticks get swallowed by LinkedIn's scroll
+            # containers and barely advance the feed.
+            total_scroll = random.randint(900, 1500)
             scrolled = 0
             while scrolled < total_scroll:
-                tick = min(tick_size + random.randint(-15, 15), total_scroll - scrolled)
+                tick = min(random.randint(250, 400), total_scroll - scrolled)
                 await page.mouse.wheel(0, tick)
-                await asyncio.sleep(random.uniform(0.015, 0.06))  # Tiny gap between ticks
+                await asyncio.sleep(random.uniform(0.08, 0.2))
                 scrolled += tick
 
+            await asyncio.sleep(random.uniform(1.0, 2.0))
+
+            # If the wheel didn't actually move the page, force it. Pulling the
+            # last card into view scrolls whichever container is really
+            # scrolling, so it works even when window.scrollY never changes.
+            after_y = await page.evaluate("window.scrollY")
+            if after_y - before_y < 100:
+                if card_keys:
+                    try:
+                        await cards.last.scroll_into_view_if_needed(timeout=5000)
+                    except Exception:
+                        await page.evaluate(f"window.scrollBy(0, {total_scroll})")
+                else:
+                    await page.evaluate(f"window.scrollBy(0, {total_scroll})")
+                await asyncio.sleep(random.uniform(0.5, 1.0))
+                after_y = await page.evaluate("window.scrollY")
+                if scroll_count <= 3:
+                    print(f"  [!] Wheel scroll had no effect (y {before_y}→{after_y}); forced scroll instead.")
+
+            # Some company feeds stop auto-loading and show a "Show more results"
+            # button at the bottom instead.
+            try:
+                show_more = page.get_by_role(
+                    "button", name=re.compile(r"^\s*(show more results|load more)", re.I)
+                ).filter(visible=True)
+                if await show_more.count():
+                    await show_more.first.click(timeout=5000)
+                    await asyncio.sleep(random.uniform(1.5, 2.5))
+            except Exception:
+                pass
+
             # Pause after scrolling — sometimes longer (reading a post)
-            if random.random() < 0.2:
-                await asyncio.sleep(random.uniform(4.0, 8.0))
+            if random.random() < 0.15:
+                await asyncio.sleep(random.uniform(2.5, 4.0))
             else:
-                await asyncio.sleep(random.uniform(2.0, 4.0))
+                await asyncio.sleep(random.uniform(1.0, 2.0))
 
             if scroll_count % 5 == 0:
                 print(f"  Scrolled {scroll_count} times, {len(posts)} posts so far...")
 
         print(f"\nDone! Scraped {len(posts)} posts.")
+        if posts and not any(p["date"] for p in posts):
+            print(
+                "[!] No post dates were found — LinkedIn's markup has changed.\n"
+                f"    The {months_back}-month limit was NOT applied, and the "
+                "Post Age column will be blank."
+            )
         await browser.close()
 
     return posts
 
 
-# ── Gemini: Generate Summaries (batch of 5) ──────────────────────────────────
+# ── DeepSeek: Generate Summaries (batch of 10) ─────────────────────────────────
 
 SUMMARY_CHUNK_SIZE = 10
 
 
-def generate_summaries_batch(post_texts: list[str], post_ages: list[str]) -> list[str]:
-    """Generate summaries for up to 10 posts in a single Gemini call."""
-    api_key = os.getenv("GEMINI_API_KEY")
+def generate_summaries_batch(post_texts: list[str], post_dates: list[str]) -> list[str]:
+    """Generate summaries for up to 10 posts in a single DeepSeek call.
+
+    DeepSeek writes 'Event Name – Location'; the exact post date is put in
+    front here, so the model never has to work out a date.
+    """
+    api_key = os.getenv("DEEPSEEK_API_KEY")
     if not api_key:
-        return [""] * len(post_texts)
+        print("    [!] DEEPSEEK_API_KEY is not set. Filling as empty.")
+        return [""] * len(post_texts), ["N/A"] * len(post_texts)
 
-    # Build numbered prompt with ages so Gemini can calculate dates
     numbered_posts = ""
-    for i, (text, age) in enumerate(zip(post_texts, post_ages), 1):
-        numbered_posts += f"Post {i} (posted {age} ago):\n{text}\n\n"
-
-    client = genai.Client(api_key=api_key)
+    for i, text in enumerate(post_texts, 1):
+        numbered_posts += f"Post {i}:\n{text}\n\n"
 
     try:
-        resp = client.models.generate_content(
-            model=GEMINI_MODEL,
-            config={
-                "response_mime_type": "application/json",
-                "response_schema": BatchSummaries,
-                "system_instruction": (
-                    "You summarize LinkedIn posts concisely. "
-                    "Output ONLY valid JSON matching the schema. "
-                    "Return exactly one summary per post, in the same order."
-                ),
-            },
-            contents=f"""Today's date is {datetime.now().strftime('%B %d, %Y')}. Each post includes how long ago it was posted (e.g. "1w ago", "2mo ago"). Use today's date and the post age to calculate the approximate date of the post/event. For example, if today is April 1, 2026 and a post was "1w ago", the post date is approximately March 25, 2026.
-
-For each of the following {len(post_texts)} LinkedIn posts, read each post properly and provide TWO outputs:
+        # DeepSeek's API is OpenAI-compatible. Strict json_schema isn't supported,
+        # so this uses json_object mode (the JSON shape is spelled out in the
+        # prompt) and validates with pydantic. Thinking is disabled — V4.1-Flash
+        # defaults it on, and summarizing doesn't need it.
+        resp = requests.post(
+            f"{DEEPSEEK_BASE_URL.rstrip('/')}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": DEEPSEEK_MODEL,
+                "temperature": 0.3,
+                "response_format": {"type": "json_object"},
+                "thinking": {"type": "disabled"},
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You summarize LinkedIn posts concisely. "
+                            "Output ONLY valid JSON matching the requested shape. "
+                            "Return exactly one summary and one category per post, in the same order."
+                        ),
+                    },
+                    {"role": "user", "content": f"""For each of the following {len(post_texts)} LinkedIn posts, read each post properly and provide TWO outputs:
 
 1. A "summary" formatted as TWO SEPARATE LINES using newline characters (\\n):
-   LINE 1: Calculated Date – Event Name – Location (use – dashes to separate. Use the calculated date, not the relative age.)
-   LINE 2: One simple sentence explaining the event.
+    LINE 1: “Event Name – Location (City, Country)” (use – dashes to separate. Do NOT include a date — it is added automatically. For the location, use the verified city, country of the in-person event the post is referring to. If post refers to a linkedin announcement not tied to an actual event, use ‘LinkedIn’ for ‘Location’. For online events, use ‘Online Event’ for ‘Location’. Use your best judgement for the location, others could include ‘Webinar’, simply the ‘Country’ if the city is N/A or it is a general online event) 
+    LINE 2: “One simple sentence explaining the event.”
 
-2. A "category" — one of: Conferences / Keynotes / Webinars, Financial Events, Corporate Milestones, Community Engagement / Sponsorships, Career Fairs / Student Events, Celebrations, or N/A if not an event.
+2. A "category" — one of: conferences / keynotes / panels/ tradeshows / awards, webinars; sponsorships;  community engagement; sustainability initiatives; student / career events; public holidays / major celebrations and observances; corporate milestones & partnerships; financial events; or N/A if an event doesn’t fit into one of these in categories.
 
 IMPORTANT: Each line MUST be separated by a newline character (\\n). Do NOT put everything on one line.
 
-BELOW THAT TELL ME WHICH CATEGORY THE EVENT WOULD FALL UNDER HERE ARE SOME EXAMPLES OF WHAT IT COULD BE Conferences / Keynotes / wEBINARS  / Financial Events / Corporate Milestones / Community Engagement / Sponsorships
+BELOW THAT TELL ME WHICH CATEGORY THE EVENT WOULD FALL UNDER HERE ARE SOME EXAMPLES OF WHAT IT COULD BE conferences / keynotes / panels/ tradeshows / awards, webinars; sponsorships;  community engagement; sustainability initiatives; student / career events; public holidays / major celebrations and observances; corporate milestones & partnerships; financial events
 
 Examples of good responses:
 
-"December 2025 – Roberto Rocca After School Showcase – Pindamonhangaba, Brazil
-Students from Escola Isabel do Carmo Nogueira presented robotics projects developed to solve real school challenges, marking the conclusion of the learning cycle.
+"Enactus Canada National Championship Showcase – Montreal, Canada
+Desjardins celebrates Saint Mary's University's victory at the Enactus Canada National Championship held at Complexe Desjardins.”
 
-"December 2025 – Roberto Rocca Technical School Graduation Session – Campana, Argentina
-Ahead of their graduation, the Class of 2025 met with Southern Cone President Andrea Previtali to discuss career development, Industry 4.0 skills, and the impact of AI.
+"Employer Recognition Awards – Online Event
+Desjardins celebrates receiving six prestigious awards in 2026 for its commitment to inclusivity, employee onboarding, and workplace wellness.”
 
-"January 2026 – Chevron Houston Marathon Volunteering – Houston, Texas
-For the 13th consecutive year, 60 Tenaris team members volunteered to support runners with refreshments and cheering along the marathon course.
+"Air Transat Partnership Announcement – N/A
+Desjardins and Air Transat announced a strategic partnership to launch a new line of travel-focused credit cards.”
 
-{numbered_posts}""",
+Respond with JSON in exactly this shape, with {len(post_texts)} items in each list:
+{{"summaries": ["<summary for post 1>", ...], "categories": ["<category for post 1>", ...]}}
+
+{numbered_posts}"""},
+                ],
+            },
+            timeout=120,
         )
+        resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"]["content"] or ""
+        if not content.strip():
+            raise ValueError("DeepSeek returned empty content")
 
-        result = BatchSummaries.model_validate_json(resp.text)
+        result = BatchSummaries.model_validate_json(content)
 
         # Ensure we have the right number of summaries and categories
         summaries = result.summaries
@@ -329,9 +665,13 @@ For the 13th consecutive year, 60 Tenaris team members volunteered to support ru
             summaries.append("")
         while len(categories) < len(post_texts):
             categories.append("N/A")
+        summaries = [
+            f"{date} – {summary}" if date and summary else summary
+            for date, summary in zip(post_dates, summaries)
+        ]
         return summaries[:len(post_texts)], categories[:len(post_texts)]
     except Exception as e:
-        print(f"    [!] Gemini error: {e}. Filling as empty.")
+        print(f"    [!] DeepSeek error: {e}. Filling as empty.")
         return [""] * len(post_texts), ["N/A"] * len(post_texts)
 
 
@@ -359,7 +699,7 @@ def save_to_excel(posts: list[dict], company_url: str) -> str:
     normal_font = InlineFont()
 
     for row_idx, post in enumerate(posts, 2):
-        ws.cell(row=row_idx, column=1, value=post.get("age", ""))
+        ws.cell(row=row_idx, column=1, value=post.get("date") or post.get("age", ""))
         ws.cell(row=row_idx, column=2, value=post.get("content", ""))
 
         # Format summary: first line bold, rest normal
@@ -399,10 +739,18 @@ async def _standalone_main():
     company_url = input("Enter LinkedIn company URL: ").strip()
     months_back = input("How many months back? ").strip()
     months_back = int(months_back) if months_back else 3
-    use_summary = input("Generate Gemini summaries? (yes/no): ").strip().lower() == "yes"
+    use_summary = input("Generate DeepSeek summaries? (yes/no): ").strip().lower() == "yes"
 
-    # Step 1: Scrape posts
-    raw_posts = await scrape_linkedin_posts(company_url, months_back)
+    # Step 1: Scrape posts — keep whatever we got if the run is cut short
+    try:
+        raw_posts = await scrape_linkedin_posts(company_url, months_back)
+    except KeyboardInterrupt:
+        raw_posts = list(PARTIAL_POSTS)
+        print(f"\n⚠️  Interrupted — exporting the {len(raw_posts)} posts scraped so far.")
+    except Exception as e:
+        raw_posts = list(PARTIAL_POSTS)
+        print(f"\n⚠️  Scrape stopped ({e}) — exporting the {len(raw_posts)} posts scraped so far.")
+
     if not raw_posts:
         print("\n⚠️  No posts found.")
         return
@@ -418,12 +766,13 @@ async def _standalone_main():
 
             print(f"  Batch {batch_num}/{total_batches} ({len(batch)} posts)...")
             texts = [raw["text"] for raw in batch]
-            ages = [raw["age"] for raw in batch]
-            summaries, categories = generate_summaries_batch(texts, ages)
+            dates = [raw.get("date", "") for raw in batch]
+            summaries, categories = generate_summaries_batch(texts, dates)
 
             for raw, summary, category in zip(batch, summaries, categories):
                 posts.append({
                     "age": raw["age"],
+                    "date": raw.get("date", ""),
                     "content": raw["text"],
                     "summary": summary,
                     "category": category,
@@ -434,6 +783,7 @@ async def _standalone_main():
         for raw in raw_posts:
             posts.append({
                 "age": raw["age"],
+                "date": raw.get("date", ""),
                 "content": raw["text"],
                 "summary": "",
                 "category": "",
